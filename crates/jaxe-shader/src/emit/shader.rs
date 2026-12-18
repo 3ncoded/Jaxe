@@ -268,6 +268,12 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: each view-heap handle made, `(sampler, non-uniform)`.
+    pub(super) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -732,6 +738,8 @@ impl Shader {
         // Programs named in `heap_nonuniform_programs` (RDNA 2: two compute programs whose lanes
         // hold different indices without the mark) have every non-constant index marked.
         let nonuniform = nonuniform || (self.force_nonuniform && !matches!(index, V::Const(_)));
+        #[cfg(test)]
+        HEAP_HANDLES.with(|h| h.borrow_mut().push((sampler, nonuniform)));
         let index = if super::lower::heap_first_lane()
             && self.pixel
             && !nonuniform
@@ -915,9 +923,28 @@ impl Shader {
         let amd_heap_forms = super::lower::heap_first_lane();
         self.m.set_keep_first_lane(amd_heap_forms && self.pixel);
         self.m.set_keep_non_uniform(amd_heap_forms || protect_loads);
+        // `JAXE_FAST_FP` (`bitcode/fastfp.rs`): the flags the writer may give float operations.
+        self.m.set_fast_flags(super::fast_fp().flags);
+        if super::fast_fp().on() {
+            let strict = |sig: &[super::container::SigElement]| -> Vec<u32> {
+                (0..sig.len() as u32)
+                    .filter(|&id| super::bitcode::strict_kind(sig[id as usize].kind))
+                    .collect()
+            };
+            let (outputs, prims) = (strict(&self.outputs), strict(&self.prims));
+            self.m.set_exact_outputs(outputs, prims);
+        }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            // `JAXE_SPLIT_JOINS` (`bitcode/tree.rs`): compute programs only.
+            if self.threads.is_some()
+                && self.mesh.is_none()
+                && super::split_joins()
+                && self.m.split_side_joins()
+            {
+                self.m.tidy_split(passes);
+            }
             let used = if passes & super::bitcode::opt::NEW != 0 {
                 self.m.usage()
             } else {

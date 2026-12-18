@@ -232,6 +232,9 @@ unsafe extern "C" fn building(regs: *mut Regs) {
     let values = (base + VALUES) as *mut f32;
     let stub = RETURN_STUB.load(Ordering::Acquire);
     let percent = FLARE_PERCENT.load(Ordering::Relaxed);
+    // The light sprites use a separate additive draw. Publish the same frame's
+    // setting even on the fast path that leaves native post-processing alone.
+    jaxe_gpu::set_flare_percent(if off[Effect::LensFlares as usize] { 0 } else { percent });
     if (off == [false; 3] && percent == 100) || stub == 0 {
         return;
     }
@@ -446,10 +449,25 @@ mod tests {
         unsafe { restore_vignettes(table.as_mut_ptr(), &were) };
         assert_eq!(table, before);
     }
+
+    #[test]
+    fn the_film_grain_stays_unless_turned_off() {
+        assert!(!grain_is_off(None));
+        assert!(!grain_is_off(Some("on")) && !grain_is_off(Some("1")));
+        assert!(grain_is_off(Some("off")) && grain_is_off(Some("0")));
+    }
 }
 
-/// The vignette option from the launcher's environment: left out unless `JAXE_VIGNETTE` is `on` or `1`.
+/// The options from the environment: the vignette is left out unless `JAXE_VIGNETTE` is `on` or `1`;
+/// the film grain stays unless `JAXE_FILM_GRAIN` is `off` or `0`. `JAXE_FILM_GRAIN` by DexterZoo.
 pub fn from_env() {
     let on = crate::switch::on("JAXE_VIGNETTE");
     set(Effect::Vignette, !on);
+    let grain = crate::switch::word("JAXE_FILM_GRAIN", &["on", "1", "off", "0"]);
+    set(Effect::FilmGrain, grain_is_off(grain));
+}
+
+/// Whether the word read of `JAXE_FILM_GRAIN` leaves the film grain out: only `off` and `0` do.
+fn grain_is_off(word: Option<&str>) -> bool {
+    matches!(word, Some("off" | "0"))
 }

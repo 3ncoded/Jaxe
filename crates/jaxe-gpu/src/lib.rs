@@ -47,6 +47,8 @@ mod allocators;
 pub mod antilag;
 mod askwhy;
 mod barriers;
+/// `JAXE_D3D_BG_IDLE`: the D3D12 runtime's background threads at idle priority.
+mod bgidle;
 mod bufobj;
 pub mod bvh;
 mod byteviews;
@@ -58,6 +60,8 @@ mod constcheck;
 pub mod copyback;
 mod cullfirst;
 mod copyheaps;
+mod corona;
+pub use corona::set_flare_percent;
 #[cfg(feature = "diagnostics")]
 mod copystat;
 pub mod dlss;

@@ -1021,7 +1021,7 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn old_merge(&mut self, passes: u32) -> bool {
+    pub(super) fn old_merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -1201,6 +1201,7 @@ impl Module {
                             if let V::Inst(f) = first {
                                 index_kinds[f as usize] |= index_kinds[i as usize];
                             }
+                            self.keep_strict(i, first);
                             repl[i as usize] = Some(first);
                             changed = true;
                             continue;
@@ -1518,7 +1519,7 @@ impl Module {
     /// loses the branching block's values at its joins, and so do the joins
     /// of blocks that nothing reaches any more. Returns whether a branch
     /// changed.
-    fn old_prune(&mut self) -> bool {
+    pub(super) fn old_prune(&mut self) -> bool {
         let mut changed = false;
         for b in 0..self.blocks.len() {
             let Some(Term::CondBr(c, t, f)) = self.blocks[b].term else {
@@ -1568,7 +1569,7 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn old_drop_dead(&mut self) {
+    pub(super) fn old_drop_dead(&mut self) {
         let effects = self.old_effects();
         let reached = self.old_reached();
         let mut live = vec![false; self.insts.len()];

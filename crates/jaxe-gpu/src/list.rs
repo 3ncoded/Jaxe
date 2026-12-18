@@ -2086,7 +2086,7 @@ pub(crate) fn copy_into_block(
     // compression on AMD) visible to the copy. A texture of the layer's
     // own (`rest().is_some()`) is moved by `uses`, in `own_use`.
     let bracket = if copy.rest().is_none() {
-        list.layout_of_now(&copy, subresource)
+        list.layout_for_copy(&copy, subresource)
             .filter(|&l| !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
             .map(|l| {
                 crate::barriers::around(
@@ -2103,7 +2103,11 @@ pub(crate) fn copy_into_block(
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
     }
-    uses(list, resource, COPY_SOURCE);
+    // A bracket out of a write layout and back keeps the list's last write
+    // use as it was, so a second copy in the same list sees that layout too.
+    if copy.rest().is_some() || bracket.is_none() || list.last_use(&copy).is_none() {
+        uses(list, resource, COPY_SOURCE);
+    }
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     if let Some([to_barrier, _]) = bracket {

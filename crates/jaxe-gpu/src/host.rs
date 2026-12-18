@@ -2875,6 +2875,8 @@ fn create() -> windows::core::Result<Host> {
             });
             tracing::info!(ok = done.is_ok(), "host device: driver background work off (JAXE_D3D12_BACKGROUND=0)");
         }
+        // `JAXE_D3D_BG_IDLE=1` keeps that work, at idle priority.
+        crate::bgidle::start();
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -14572,6 +14574,43 @@ impl HostList {
             std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
         });
         crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
+    }
+
+    /// The layout of flattened `subresource` of `copy` for a copy read in
+    /// the middle of this list: a barrier of this list's that covers it wins;
+    /// otherwise, when the list already wrote the texture on the GPU (its
+    /// move into that layout was recorded by the title in an earlier list,
+    /// so the submitted layout is stale here), the layout that write needs.
+    /// Bracketing out of the stale layout instead left the copy reading
+    /// before the writes landed: the phone's saved photos came out black.
+    pub(crate) fn layout_for_copy(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+    ) -> Option<u32> {
+        let initial = copy.layout_of(subresource)?;
+        const UNTOUCHED: u32 = u32::MAX - 1;
+        {
+            let shape = copy.shape();
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+                std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
+            });
+            let resolved = crate::barriers::resolve_subresource_layout(shape, UNTOUCHED, relevant, subresource)?;
+            if resolved != UNTOUCHED {
+                return Some(resolved);
+            }
+        }
+        const DEPTH: u32 = 0x2;
+        let inferred = match self.last_use(copy) {
+            Some(0x4) => Some(crate::barriers::LAYOUT_RENDER_TARGET),
+            Some(0x8) if copy.flags() & DEPTH == 0 => Some(crate::barriers::LAYOUT_UNORDERED_ACCESS),
+            Some(0x10) => Some(crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE),
+            Some(0x400) => Some(crate::barriers::LAYOUT_COPY_DEST),
+            Some(0x1000) => Some(crate::barriers::LAYOUT_RESOLVE_DEST),
+            _ => None,
+        };
+        Some(inferred.unwrap_or(initial))
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)

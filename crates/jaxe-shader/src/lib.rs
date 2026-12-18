@@ -67,6 +67,10 @@ const OWN_SOURCES: &[(&str, &str)] = &[
     ("dxil.rs", include_str!("dxil.rs")),
     ("emit/alike.rs", include_str!("emit/alike.rs")),
     ("emit/bitcode.rs", include_str!("emit/bitcode.rs")),
+    (
+        "emit/bitcode/fastfp.rs",
+        include_str!("emit/bitcode/fastfp.rs"),
+    ),
     ("emit/bitcode/opt.rs", include_str!("emit/bitcode/opt.rs")),
     (
         "emit/bitcode/opt_old.rs",
@@ -76,6 +80,7 @@ const OWN_SOURCES: &[(&str, &str)] = &[
         "emit/bitcode/pairs.rs",
         include_str!("emit/bitcode/pairs.rs"),
     ),
+    ("emit/bitcode/tree.rs", include_str!("emit/bitcode/tree.rs")),
     (
         "emit/bitcode/uniform.rs",
         include_str!("emit/bitcode/uniform.rs"),
@@ -119,6 +124,7 @@ pub const SWITCHES: &[&str] = &[
     "JAXE_AMD_PLAIN_BRANCHES",
     "JAXE_BARRIER_FENCE",
     "JAXE_BVH_FENCES",
+    "JAXE_FAST_FP",
     "JAXE_HEAP_FIRST_LANE",
     "JAXE_RT_MIN_T",
     "JAXE_HEAP_NONUNIFORM",
@@ -131,7 +137,10 @@ pub const SWITCHES: &[&str] = &[
     "JAXE_MESH_WAVE32",
     "JAXE_NO_LIVE_QUADS",
     "JAXE_SHADER_LOOP_LIMIT",
+    "JAXE_SHADER_NONUNIFORM_HELPER",
     "JAXE_SHADER_OPT",
+    "JAXE_SMEM_VEC",
+    "JAXE_SPLIT_JOINS",
     "JAXE_COHERENT_VIEWS",
     "JAXE_RDNA_FLOAT",
     "JAXE_UNIFORM_LOADS",
@@ -166,6 +175,8 @@ mod switches_tests {
         "JAXE_D3D12_DEBUG",
         "JAXE_DXIL",
         "JAXE_KEY_SOURCES_DUMP",
+        "JAXE_TEST_CONTAINERS",
+        "JAXE_TEST_GRAPHS",
         "JAXE_WARP",
     ];
 
