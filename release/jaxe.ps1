@@ -144,6 +144,11 @@ function Test-FlareEngine([string]$Path, [string]$key = 'lens_flare_intensity') 
 $Ini = Join-Path $Root 'jaxe.ini'
 $Repo = 'MrEikka/jaxe'
 $MirrorRepo = 'JaxeMaster/Jaxe'  # GitHub: where updates are checked for and downloaded from
+# Discord Rich Presence: the Discord application whose name Discord shows after "Playing" (from
+# https://discord.com/developers/applications). Hardcoded here once: the same ID for every user.
+$DiscordAppId = '1583664084044353639'
+# Rich Presence picture: upload your image on the Discord app's Rich Presence > Art Assets page with this exact key.
+$DiscordAssetKey = 'jaxe'
 
 # The title's executable and title ID come from the game folder's own MicrosoftGame.Config, so any title
 # folder the player picks works; nothing title-specific is written here.
@@ -313,6 +318,7 @@ $Defaults = [ordered]@{
     AmdNrOtterRR = 'Off'
     FwOn = 'Off'; FwWithFg = 'Off'; FwStrength = '100%'; FwMaxDeg = '6'; FwFov = '70'; FwEdge = 'Inpaint'; FwOverscan = '4%'; FwSmooth = '35%'; FwPad = '200'
     AmdNrQuickNr = 'Off'; AmdNrQuickRr = 'Off'; AmdNrQuickPt = 'Off'; AmdNrQuickPreset = 'Balanced'
+    DiscordPresence = 'On'
 }
 
 # Shader and pipeline cache: one shared folder for every jaxe install and version (%LOCALAPPDATA%\jaxe\cache, where
@@ -8645,6 +8651,7 @@ $help = @{
     AmdNrNeuralLight  = "Enables neural lighting enhancement inside the active Neural Rendering runtime."
     AmdNrQuickNr      = "Applies a neural model to the game image. Low latency costs the least GPU time. This switch uses Auto if Neural runtime is Off. On Play, Jaxe checks for a local model and offers setup if needed."
     AmdNrQuickPreset  = "Quality: sharpest and steadiest picture (3 neural passes, full size, smooth frame pacing). Balanced: in between. Low latency: 1 pass at 67% size and the quickest frame pacing. Custom: the switch only turns neural rendering on; the advanced settings below decide the rest."
+    DiscordPresence   = "Shows in Discord what you are doing: in the launcher, or playing the game (with the time played). Needs the Discord app open on this PC. Off: the launcher does not connect to Discord."
 }
 
 # ---- state ----
@@ -12535,6 +12542,7 @@ Add-Choice $sec 'Theme' 'Theme' @($script:uiThemes.Keys) -Swatch
 Add-Choice $sec 'Language' 'Language' @($LangShow.Values | ForEach-Object { [string]$_ }) -Combo
 Add-Choice $sec 'UI scale' 'UiScale' @('Auto', '75%', '85%', '100%', '115%', '125%', '150%')
 Add-Choice $sec 'Auto-hide help bar' 'AutoHideHelp' @('Off', 'On')
+Add-Choice $sec 'Discord Rich Presence' 'DiscordPresence' @('Off', 'On')
 $sec = New-UiSection $pSy 'Game window and overlay'
 Add-Choice $sec 'Window' 'Window' @('Borderless', 'Fullscreen', 'Windowed', 'Borderless (No Signal fix)')
 Add-Choice $sec 'F9 overlay at start' 'Overlay' @('Off', 'On')
@@ -13310,9 +13318,11 @@ function Update-GameRunning {
         }
         $script:gameStart = $null
     }
+    $newStart = $false
     if ($on -and !$script:gameStart) {
         $script:gameStart = try { $p.StartTime } catch { $null }
         if (!$script:gameStart) { $script:gameStart = Get-Date }
+        $newStart = $true
         foreach ($prior in $script:crashChecks) {
             if (!$prior.BeforeUtc) {
                 $prior.BeforeUtc = $script:gameStart.ToUniversalTime()
@@ -13323,6 +13333,7 @@ function Update-GameRunning {
     # The running time ticks on; the rest changes only when the game starts or ends.
     if ($on -or $changed) { try { Set-GameRunningLook $on } catch { Write-Verbose $_ } }
     if ($changed -and $on) { Update-PlayState }
+    if ($changed -or $ended -or $newStart) { try { Sync-DiscordPresence } catch { Write-Verbose $_ } }
     # Check before the potentially long last-session scan. A busy file gets
     # another chance on the existing two-second timer without blocking the UI.
     if (!$on -and $script:crashChecks.Count -and !$script:bgBusy) { Ask-CrashUpload }
@@ -13401,6 +13412,7 @@ function Show-Tier {
     Set-DockSummary $launchSummary
     Update-PlayState
     if ($script:uiDescKey) { Set-Desc $script:uiDescKey }
+    try { Sync-DiscordPresence } catch { Write-Verbose $_ }
 }
 
 # =============================== theme and language ===============================
@@ -13560,6 +13572,257 @@ function Step-Pad {
 $script:padTimer = New-Object Windows.Threading.DispatcherTimer
 $script:padTimer.Interval = [TimeSpan]::FromMilliseconds(40)
 $script:padTimer.Add_Tick({ try { Step-Pad } catch { } })
+
+# =============================== Discord Rich Presence ===============================
+# The launcher shows its state in Discord through Discord's own local IPC pipe (no extra files or modules).
+# It works when the Discord desktop app runs on this PC. The application ID is $DiscordAppId above (the same for every
+# user). The connection runs on a background thread; a Discord that is closed or opened later is found again by itself.
+if (-not ('jaxeLauncher.DiscordPresence' -as [type])) {
+Add-Type -ReferencedAssemblies System.Core -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Text;
+using System.Threading;
+
+namespace jaxeLauncher {
+public static class DiscordPresence {
+    static readonly object Gate = new object();
+    static readonly object WriteLock = new object();
+    static string appId = "";
+    static string activity = null;
+    static long version = 1;
+    static NamedPipeClientStream pipe;
+    static bool ready = false;
+    static Thread worker = null;
+    static int lastTryTick = 0;
+    static bool triedOnce = false;
+
+    public static void Start(string id, string json) {
+        if (string.IsNullOrEmpty(id)) { Disable(); return; }
+        lock (Gate) {
+            appId = id;
+            activity = json;
+            version++;
+            if (worker == null || !worker.IsAlive) {
+                worker = new Thread(WorkerLoop);
+                worker.IsBackground = true;
+                worker.Name = "Jaxe Discord Presence";
+                worker.Start();
+            }
+            Monitor.PulseAll(Gate);
+        }
+    }
+
+    public static void Disable() {
+        NamedPipeClientStream p;
+        lock (Gate) {
+            appId = "";
+            activity = null;
+            version++;
+            p = pipe; pipe = null; ready = false;
+            Monitor.PulseAll(Gate);
+        }
+        if (p != null) { try { p.Dispose(); } catch { } }
+    }
+
+    static void DropPipe(NamedPipeClientStream p) {
+        lock (Gate) {
+            if (pipe == p) { pipe = null; ready = false; }
+            Monitor.PulseAll(Gate);
+        }
+        if (p != null) { try { p.Dispose(); } catch { } }
+    }
+
+    static NamedPipeClientStream TryConnect() {
+        for (int i = 0; i < 10; i++) {
+            NamedPipeClientStream p = null;
+            try {
+                p = new NamedPipeClientStream(".", "discord-ipc-" + i, PipeDirection.InOut, PipeOptions.Asynchronous);
+                p.Connect(200);
+                if (p.IsConnected) return p;
+            } catch { }
+            if (p != null) { try { p.Dispose(); } catch { } }
+        }
+        return null;
+    }
+
+    static bool SendRaw(NamedPipeClientStream p, int op, byte[] payload) {
+        lock (WriteLock) {
+            try {
+                byte[] head = new byte[8];
+                BitConverter.GetBytes(op).CopyTo(head, 0);
+                BitConverter.GetBytes(payload.Length).CopyTo(head, 4);
+                p.Write(head, 0, 8);
+                if (payload.Length > 0) p.Write(payload, 0, payload.Length);
+                p.Flush();
+                return true;
+            } catch { return false; }
+        }
+    }
+
+    static bool SendJson(NamedPipeClientStream p, int op, string json) {
+        return SendRaw(p, op, Encoding.UTF8.GetBytes(json));
+    }
+
+    static byte[] ReadExact(Stream s, int count) {
+        byte[] buf = new byte[count];
+        int off = 0;
+        while (off < count) {
+            int n = s.Read(buf, off, count - off);
+            if (n <= 0) return null;
+            off += n;
+        }
+        return buf;
+    }
+
+    static void ReadLoop(NamedPipeClientStream p) {
+        try {
+            while (true) {
+                byte[] hdr = ReadExact(p, 8);
+                if (hdr == null) break;
+                int op = BitConverter.ToInt32(hdr, 0);
+                int len = BitConverter.ToInt32(hdr, 4);
+                if (len < 0 || len > 1048576) break;
+                byte[] data = len == 0 ? new byte[0] : ReadExact(p, len);
+                if (data == null) break;
+                if (op == 1) {
+                    string text = Encoding.UTF8.GetString(data).Replace(" ", "");
+                    if (text.IndexOf("\"evt\":\"READY\"", StringComparison.Ordinal) >= 0) {
+                        lock (Gate) { if (pipe == p) { ready = true; Monitor.PulseAll(Gate); } }
+                    }
+                } else if (op == 3) {
+                    SendRaw(p, 4, data);
+                } else if (op == 2) {
+                    break;
+                }
+            }
+        } catch { }
+        DropPipe(p);
+    }
+
+    static void WorkerLoop() {
+        long sentVersion = 0;
+        string openId = "";
+        int pid = Process.GetCurrentProcess().Id;
+        while (true) {
+            string id;
+            lock (Gate) { id = appId; }
+            if (string.IsNullOrEmpty(id)) {
+                openId = ""; sentVersion = 0;
+                lock (Gate) { if (string.IsNullOrEmpty(appId)) Monitor.Wait(Gate, 500); }
+                continue;
+            }
+            NamedPipeClientStream p;
+            lock (Gate) { p = pipe; }
+            if (p != null && openId != id) {
+                // Another application ID: close the old connection so the handshake runs again.
+                DropPipe(p);
+                openId = ""; sentVersion = 0;
+                continue;
+            }
+            if (p == null) {
+                openId = ""; sentVersion = 0;
+                int now = Environment.TickCount;
+                if (triedOnce && unchecked(now - lastTryTick) < 5000) {
+                    lock (Gate) { if (string.IsNullOrEmpty(appId) || pipe != null) continue; Monitor.Wait(Gate, 500); }
+                    continue;
+                }
+                triedOnce = true; lastTryTick = now;
+                NamedPipeClientStream np = TryConnect();
+                if (np == null) {
+                    lock (Gate) { if (pipe == null) Monitor.Wait(Gate, 500); }
+                    continue;
+                }
+                lock (Gate) { pipe = np; ready = false; }
+                Thread reader = new Thread(delegate() { ReadLoop(np); });
+                reader.IsBackground = true; reader.Name = "Jaxe Discord Reader";
+                reader.Start();
+                openId = id;
+                if (!SendJson(np, 0, "{\"v\":1,\"client_id\":\"" + id + "\"}")) { DropPipe(np); openId = ""; }
+                continue;
+            }
+            bool isReady;
+            lock (Gate) { isReady = ready && pipe == p; }
+            if (!isReady) {
+                lock (Gate) { if (pipe == p && !ready && !string.IsNullOrEmpty(appId)) Monitor.Wait(Gate, 250); }
+                continue;
+            }
+            string act; long ver;
+            lock (Gate) { act = activity; ver = version; }
+            if (ver != sentVersion && act != null) {
+                string nonce = Guid.NewGuid().ToString("N");
+                string frame = "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":" + pid + ",\"activity\":" + act + "},\"nonce\":\"" + nonce + "\"}";
+                if (SendJson(p, 1, frame)) { sentVersion = ver; }
+                else { DropPipe(p); openId = ""; continue; }
+            }
+            lock (Gate) {
+                if (pipe == p && version == sentVersion) Monitor.Wait(Gate, 1000);
+            }
+        }
+    }
+}
+}
+'@
+}
+$script:discordSig = ''
+$script:discordState = ''
+$script:discordSince = $null
+function Get-TitleDisplayName($dir) {
+    if (-not $dir) { return '' }
+    $cfg = Join-Path $dir 'MicrosoftGame.Config'
+    if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) { return '' }
+    try {
+        $text = Get-Content -LiteralPath $cfg -Raw -ErrorAction Stop
+        $m = [regex]::Match($text, '<DisplayName>\s*([^<]+?)\s*</DisplayName>')
+        if ($m.Success) { return [System.Net.WebUtility]::HtmlDecode($m.Groups[1].Value.Trim()) }
+    } catch { }
+    ''
+}
+function Sync-DiscordPresence {
+    if (-not ('jaxeLauncher.DiscordPresence' -as [type])) { return }
+    $id = ([string]$DiscordAppId).Trim()
+    if ([string]$s.DiscordPresence -ne 'On' -or $id -notmatch '^\d{15,25}$') {
+        if ($script:discordSig) { $script:discordSig = ''; [jaxeLauncher.DiscordPresence]::Disable() }
+        return
+    }
+    $game = [bool]$script:gameRunning
+    $now = Get-Date
+    # Game state (Waiting, Playing, Crashed) and the moment it began: Discord shows the elapsed time from that moment.
+    # Crashed is set by the crash check and stays until the next game starts.
+    if ($game) {
+        if ($script:discordState -ne 'Playing' -or -not $script:discordSince -or ($script:gameStart -and [datetime]$script:discordSince -ne [datetime]$script:gameStart)) {
+            $script:discordState = 'Playing'
+            $script:discordSince = if ($script:gameStart) { [datetime]$script:gameStart } else { $now }
+        }
+    } elseif ($script:discordState -ne 'Crashed' -and $script:discordState -ne 'Waiting') {
+        $since = $now
+        if (-not $script:discordState) { try { $since = [Diagnostics.Process]::GetCurrentProcess().StartTime } catch { $since = $now } }
+        $script:discordState = 'Waiting'; $script:discordSince = $since
+    }
+    if (-not $script:discordSince) { $script:discordSince = $now }
+    $stateLabel = if ($game) { 'Playing' } elseif ($script:discordState -eq 'Crashed') { 'Crashed' } else { 'Waiting' }
+    $sinceUnix = 0L
+    try { $sinceUnix = [long]([DateTimeOffset]$script:discordSince).ToUnixTimeSeconds() } catch { $sinceUnix = 0L }
+    $profile = try { [string](Get-Profile $hw $s) } catch { '' }
+    if (-not $profile) { $profile = [string]$s.Profile }
+    $name = Get-TitleDisplayName $s.GameDir
+    if ($game) { $details = if ($name) { $name } else { 'In game' } }
+    elseif ($stateLabel -eq 'Crashed') { $details = if ($name) { "$name crashed" } else { 'Game crashed' } }
+    else { $details = 'In the launcher' }
+    if ($details.Length -gt 128) { $details = $details.Substring(0, 127) + [string][char]0x2026 }
+    $state = "$stateLabel  $([string][char]0x00B7)  Profile: $profile"
+    if ($state.Length -gt 128) { $state = $state.Substring(0, 128) }
+    $art = ([string]$DiscordAssetKey).Trim()
+    $sig = '{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $id, $stateLabel, $sinceUnix, $profile, $name, $details, $art, $Version
+    if ($sig -eq $script:discordSig) { return }
+    $act = [ordered]@{ details = $details; state = $state }
+    if ($art) { $act['assets'] = [ordered]@{ large_image = $art; large_text = "jaxe+ $Version" } }
+    if ($sinceUnix -gt 0) { $act['timestamps'] = [ordered]@{ start = $sinceUnix } }
+    $script:discordSig = $sig
+    [jaxeLauncher.DiscordPresence]::Start($id, ($act | ConvertTo-Json -Compress -Depth 5))
+}
 
 # =============================== start ===============================
 # Check the end of the newest run without scanning a multi-GB debug log on exit.
@@ -13733,6 +13996,11 @@ function Invoke-CrashCheck($check) {
     }
     $reason = if ($fatal) { 'fatal log' } elseif ($last) { 'crash record' } else { 'abnormal exit' }
     Write-CrashDecision "detected: $reason, exit $code, attempt $($check.Attempts)"
+    # Discord shows Crashed (with a timer from now) until the next game starts.
+    if (-not $check.Startup) {
+        $script:discordState = 'Crashed'; $script:discordSince = Get-Date
+        try { Sync-DiscordPresence } catch { Write-Verbose $_ }
+    }
     $a = $null
     if ($ReportUrl -and $s.CrashReports -eq 'Always') {
         $check.Sending = $true
@@ -13807,6 +14075,7 @@ if ($uiWp -and $null -ne $uiWp.WinW -and $null -ne $uiWp.WinH -and $null -ne $ui
 }
 $script:uiWin.Add_Closing({
     $script:closing = $true
+    try { [jaxeLauncher.DiscordPresence]::Disable() } catch { }
     try {
         $b = if ($script:uiWin.WindowState -eq 'Normal') { New-Object Windows.Rect $script:uiWin.Left, $script:uiWin.Top, $script:uiWin.Width, $script:uiWin.Height } else { $script:uiWin.RestoreBounds }
         [ordered]@{ WinX = [int]$b.X; WinY = [int]$b.Y; WinW = [int]$b.Width; WinH = [int]$b.Height; WinMax = ($script:uiWin.WindowState -eq 'Maximized'); Ui = 'wpf' } |
